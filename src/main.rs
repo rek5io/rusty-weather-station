@@ -3,6 +3,7 @@
 
 use alloc::format;
 use core::{cell::RefCell, net::Ipv4Addr};
+use embassy_futures::join;
 use embassy_sync::{
     blocking_mutex::{NoopMutex, raw::CriticalSectionRawMutex},
     mutex::Mutex,
@@ -58,6 +59,9 @@ static STATE: Mutex<CriticalSectionRawMutex, State> = Mutex::new(State {
 
     ip_address: None,
 });
+
+const WIFI_SSID: &'static str = "gg";
+const WIFI_PASS: &'static str = "meganet1234567";
 
 #[esp_rtos::main]
 async fn main(_sp: embassy_executor::Spawner) -> ! {
@@ -117,6 +121,11 @@ async fn main(_sp: embassy_executor::Spawner) -> ! {
     let mut adc_pin = adc_cfg.enable_pin(peripherals.GPIO3, adc::Attenuation::_11dB);
     let mut adc = adc::Adc::new(peripherals.ADC1, adc_cfg).into_async();
 
+    let mut switch = Input::new(
+        peripherals.GPIO0,
+        InputConfig::default().with_pull(Pull::Down),
+    );
+
     let w5500_int = Input::new(
         peripherals.GPIO10,
         InputConfig::default().with_pull(Pull::Up),
@@ -129,7 +138,6 @@ async fn main(_sp: embassy_executor::Spawner) -> ! {
     let mut wifi_runner = None;
     let mut _wifi_controller = None;
     let mut net_stack = None;
-    let fallback_ip = embassy_net::Ipv4Address::new(10, 0, 0, 1);
 
     let mac_addr = [0xde, 0xad, 0xbe, 0xef, 0x0f, 0x0f];
     let rng = esp_hal::rng::Rng::new();
@@ -167,27 +175,21 @@ async fn main(_sp: embassy_executor::Spawner) -> ! {
         let wifi_controller = esp_radio::wifi::WifiController::new(
             peripherals.WIFI,
             esp_radio::wifi::ControllerConfig::default().with_initial_config(
-                esp_radio::wifi::Config::AccessPoint(
-                    esp_radio::wifi::ap::AccessPointConfig::default()
-                        .with_ssid(esp_radio::wifi::Ssid::try_from("ESP32-C3").unwrap())
+                esp_radio::wifi::Config::Station(
+                    esp_radio::wifi::sta::StationConfig::default()
+                        .with_ssid(esp_radio::wifi::Ssid::try_from(WIFI_SSID).unwrap())
                         .with_authentication(esp_radio::wifi::AuthenticationMethodConfig::Wpa(
-                            esp_radio::wifi::Password::try_from("12345678").unwrap(),
+                            esp_radio::wifi::Password::try_from(WIFI_PASS).unwrap(),
                         )),
                 ),
             ),
         )
         .unwrap();
 
-        let net_config = embassy_net::Config::ipv4_static(embassy_net::StaticConfigV4 {
-            address: embassy_net::Ipv4Cidr::new(fallback_ip, 24),
-            gateway: Some(fallback_ip),
-            dns_servers: Default::default(),
-        });
-
         static STACK: StaticCell<embassy_net::StackResources<3>> = StaticCell::new();
         let (net_stack_, net_runner_) = embassy_net::new(
-            esp_radio::wifi::Interface::access_point(),
-            net_config,
+            esp_radio::wifi::Interface::station(),
+            embassy_net::Config::dhcpv4(Default::default()),
             STACK.init(embassy_net::StackResources::new()),
             rng.random() as u64,
         );
@@ -215,39 +217,14 @@ async fn main(_sp: embassy_executor::Spawner) -> ! {
         }
     };
 
-    let net_dhcp_task = async move {
-        use edge_nal::UdpBind;
-
-        if !wifi_runner_present {
-            return;
-        }
-
-        let mut buf = [0u8; 1500];
-        let mut gw_buf = [core::net::Ipv4Addr::UNSPECIFIED];
-        let buffers = edge_nal_embassy::UdpBuffers::<3, 1024, 1024, 10>::new();
-        let unbound_socket = edge_nal_embassy::Udp::new(net_stack.unwrap(), &buffers);
-        let mut bound_socket = unbound_socket
-            .bind(core::net::SocketAddr::V4(core::net::SocketAddrV4::new(
-                core::net::Ipv4Addr::UNSPECIFIED,
-                edge_dhcp::io::DEFAULT_SERVER_PORT,
-            )))
-            .await
-            .unwrap();
-
-        loop {
-            _ = edge_dhcp::io::server::run(
-                &mut edge_dhcp::server::Server::<_, 64>::new_with_et(fallback_ip),
-                &edge_dhcp::server::ServerOptions::new(fallback_ip, Some(&mut gw_buf)),
-                &mut bound_socket,
-                &mut buf,
-            )
-            .await
-            .inspect_err(|e| println!("DHCP server error: {e:?}"));
-            Timer::after_millis(500).await;
-        }
-    };
-
     let http_server_task = async {
+        if let Some(wifi_controller) = _wifi_controller.as_mut() {
+            while let Err(_) = wifi_controller.connect_async().await {
+                Timer::after_millis(125).await;
+                esp_println::println!("waiting for network");
+            }
+        }
+
         let Some(net_stack) = net_stack else {
             esp_println::println!("welp, net is not available");
             return;
@@ -303,58 +280,89 @@ async fn main(_sp: embassy_executor::Spawner) -> ! {
             let bme_value = bme.measure(&mut Delay);
             let time = Instant::now().as_millis();
 
-            {
-                STATE.lock().await.measurement = if let Ok(bme_value) = bme_value {
-                    Measurement {
-                        temperature: bme_value.temperature,
-                        pressure: bme_value.pressure / 100.0,
-                        humidity: bme_value.humidity,
-                        air_quality: mq_value,
-                        time_millis: time,
-                    }
-                } else {
-                    Measurement {
-                        temperature: 0.0,
-                        pressure: 0.0,
-                        humidity: 0.0,
-                        air_quality: mq_value,
-                        time_millis: time,
-                    }
-                };
-            }
-
-            if let Ok(display) = display.as_mut() {
-                let measurement = STATE.lock().await.measurement.clone();
-                let addr = STATE.lock().await.ip_address.clone();
-                let mut info_text = format!(
-                    "Measurement:\n temperature: {:.2} C\n pressure: {:.0} hPa\n humidity: {:.2} %\n air quality: {:.3}\n\nip address:\n ",
-                    measurement.temperature,
-                    measurement.pressure,
-                    measurement.humidity,
-                    measurement.air_quality,
-                );
-
-                if let Some(addr) = addr {
-                    info_text.push_str(&format!("{:?}", addr));
-                } else {
-                    info_text.push_str("not assigned");
+            STATE.lock().await.measurement = if let Ok(bme_value) = bme_value {
+                Measurement {
+                    temperature: bme_value.temperature,
+                    pressure: bme_value.pressure / 100.0,
+                    humidity: bme_value.humidity,
+                    air_quality: mq_value,
+                    time_millis: time,
                 }
-
-                display.clear_buffer();
-                display.draw_str(0, 0, &info_text);
-                let _ = display.flush();
-            }
+            } else {
+                Measurement {
+                    temperature: 0.0,
+                    pressure: 0.0,
+                    humidity: 0.0,
+                    air_quality: mq_value,
+                    time_millis: time,
+                }
+            };
 
             Timer::after_millis(500).await;
         }
     };
 
-    embassy_futures::join::join(
-        embassy_futures::join::join(w5500_runner_task, net_runner_task),
-        embassy_futures::join::join(
-            embassy_futures::join::join(sensors_task, http_server_task),
-            net_dhcp_task,
-        ),
+    let gui_task = async move {
+        enum GuiScreen {
+            Main,
+            NetInfo,
+        }
+
+        let mut screen = GuiScreen::Main;
+
+        loop {
+            embassy_futures::select::select(Timer::after_millis(500), async {
+                switch.wait_for_rising_edge().await;
+                screen = match screen {
+                    GuiScreen::Main => GuiScreen::NetInfo,
+                    GuiScreen::NetInfo => GuiScreen::Main,
+                };
+                Timer::after_millis(50).await;
+            })
+            .await;
+
+            let contents: alloc::string::String = match screen {
+                GuiScreen::Main => {
+                    let measurement = STATE.lock().await.measurement.clone();
+                    format!(
+                        "Measurements:\n temperature: {:.2} C\n pressure: {:.0} hPa\n humidity: {:.2} %\n air quality: {:.3}",
+                        measurement.temperature,
+                        measurement.pressure,
+                        measurement.humidity,
+                        measurement.air_quality,
+                    )
+                }
+
+                GuiScreen::NetInfo => {
+                    let mut t = if !wifi_runner_present {
+                        format!("interface: eth")
+                    } else {
+                        format!("interface: wifi\nssid: \"{}\"", WIFI_SSID)
+                    };
+
+                    t.push_str("\n\n");
+
+                    if let Some(addr) = STATE.lock().await.ip_address {
+                        t.push_str(&format!("ip:\n {:?}", addr));
+                    } else {
+                        t.push_str("ip not assigned");
+                    }
+
+                    t
+                }
+            };
+
+            if let Ok(display) = display.as_mut() {
+                display.clear_buffer();
+                display.draw_str(0, 0, &contents);
+                let _ = display.flush();
+            }
+        }
+    };
+
+    join::join(
+        join::join(w5500_runner_task, net_runner_task),
+        join::join(join::join(sensors_task, http_server_task), gui_task),
     )
     .await;
 
