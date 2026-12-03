@@ -366,6 +366,32 @@
         return;
       }
 
+      if (id === "air_quality") {
+        const reading = Number(value);
+        if (!Number.isFinite(reading)) {
+          element.textContent = "--";
+          return;
+        }
+
+        const normalized = Math.max(0, Math.min(1, reading));
+        let quality;
+
+        if (normalized <= 0.20) {
+          quality = "Bardzo dobra";
+        } else if (normalized <= 0.40) {
+          quality = "Dobra";
+        } else if (normalized <= 0.60) {
+          quality = "Umiarkowana";
+        } else if (normalized <= 0.80) {
+          quality = "Zła";
+        } else {
+          quality = "Bardzo zła";
+        }
+
+        element.textContent = quality;
+        return;
+      }
+
       const number = Number(value);
 
       element.textContent = Number.isFinite(number)

@@ -118,11 +118,15 @@ async fn main(_sp: embassy_executor::Spawner) -> ! {
     let cs = Output::new(peripherals.GPIO7, Level::High, OutputConfig::default());
 
     let mut adc_cfg = adc::AdcConfig::new();
-    let mut adc_pin = adc_cfg.enable_pin(peripherals.GPIO3, adc::Attenuation::_11dB);
+    let mut adc_pin = adc_cfg
+        .enable_pin_with_cal::<_, adc::AdcCalCurve<esp_hal::peripherals::ADC1>>(
+            peripherals.GPIO3,
+            adc::Attenuation::_11dB,
+        );
     let mut adc = adc::Adc::new(peripherals.ADC1, adc_cfg).into_async();
 
     let mut switch = Input::new(
-        peripherals.GPIO0,
+        peripherals.GPIO21,
         InputConfig::default().with_pull(Pull::Down),
     );
 
@@ -276,7 +280,7 @@ async fn main(_sp: embassy_executor::Spawner) -> ! {
         loop {
             led_0.toggle();
 
-            let mq_value = adc.read_oneshot(&mut adc_pin).await as f32 / 4095.0;
+            let mq_value = adc.read_oneshot(&mut adc_pin).await as f32 / 3006.0;
             let bme_value = bme.measure(&mut Delay);
             let time = Instant::now().as_millis();
 
@@ -317,7 +321,7 @@ async fn main(_sp: embassy_executor::Spawner) -> ! {
                     GuiScreen::Main => GuiScreen::NetInfo,
                     GuiScreen::NetInfo => GuiScreen::Main,
                 };
-                Timer::after_millis(50).await;
+                Timer::after_millis(100).await;
             })
             .await;
 
